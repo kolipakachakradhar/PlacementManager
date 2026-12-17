@@ -105,3 +105,285 @@ The server validates `MONGODB_URI`, connects to MongoDB first, and only begins l
 | `GET/POST/DELETE` | `/api/v1/shortlist*` | Legacy Phase 1 shortlist compatibility endpoints |
 
 A ready-to-import Postman collection is included in [postman_collection.json](file:///c:/Users/SUSHMA%20SHYAMALA/Downloads/PlacementManager/postman_collection.json).
+
+---
+
+## 4. Application Architecture — DOM and Runtime View
+
+### 4.1 End-to-end architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                              PLACEMENT MANAGER                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ USER / BROWSER                                                              │
+│                                                                              │
+│  ┌─────────────────┐  ┌─────────────────┐  ┌──────────────────────────────┐  │
+│  │ Dashboard       │  │ Students        │  │ Drives & Shortlisting        │  │
+│  │ index.html      │  │ students.html   │  │ shortlist.html               │  │
+│  │ dashboard.js    │  │ students.js     │  │ shortlist.js                 │  │
+│  │                 │  │ migration.js    │  │                              │  │
+│  │ KPIs, reports,  │  │ CRUD, search,   │  │ drives, eligibility, offers, │  │
+│  │ ranking, export │  │ import, audits  │  │ waitlist, allocation, export │  │
+│  └────────┬────────┘  └────────┬────────┘  └──────────────┬───────────────┘  │
+│           └────────────────────┼───────────────────────────┘                  │
+│                                ▼                                             │
+│                     ┌───────────────────────┐                                │
+│                     │ js/api.js             │                                │
+│                     │ Shared Fetch client   │                                │
+│                     │ JSON + CSV downloads  │                                │
+│                     └───────────┬───────────┘                                │
+└─────────────────────────────────┼────────────────────────────────────────────┘
+                                  │ Same-origin HTTP: /api/v1/*
+                                  ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ NODE.JS / EXPRESS SERVER                                                     │
+│                                                                              │
+│  server.js ──► MongoDB connect ──► app.js ──► static pages + REST API         │
+│                                          │                                   │
+│                                          ▼                                   │
+│  Request pipeline: JSON parser → request logger → idempotency → router        │
+│                                          │                                   │
+│             ┌────────────────────────────┼────────────────────────────┐      │
+│             ▼                            ▼                            ▼      │
+│   Student / Import              Company / Shortlist          Dashboard/Audit │
+│   controllers                   controllers                  controllers     │
+│             └────────────────────────────┼────────────────────────────┘      │
+│                                          ▼                                   │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │ DOMAIN SERVICES                                                        │  │
+│  │ eligibility + ranking │ shortlist rules │ reports/aggregation          │  │
+│  │ transactions          │ idempotency     │ audit trail │ CSV generation │  │
+│  └──────────────────────────────────────┬─────────────────────────────────┘  │
+│                                         ▼                                    │
+│                         Mongoose models / data access                         │
+└─────────────────────────────────────────┬────────────────────────────────────┘
+                                          │ Transactional reads/writes
+                                          ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ MONGODB / ATLAS REPLICA SET                                                  │
+│                                                                              │
+│  students          shortliststates           auditlogs       idempotencykeys │
+│  student profile   drives + allocations      before/after    retry/replay    │
+│  eligibility data  waitlists + legacy state  history         response cache  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+The browser owns rendering and user interaction. Express owns validation and use-case orchestration. Domain services own placement rules. MongoDB is the system of record. The same Express application serves the frontend and the API, so no separate frontend server is required.
+
+### 4.2 Frontend DOM structure
+
+```text
+PlacementManager browser application
+│
+├── Shared page shell — dashboard.js
+│   ├── #app-navbar
+│   │   └── Dashboard | Students | Shortlist navigation
+│   ├── #pageMessage
+│   │   └── success / warning / error alerts
+│   └── #app-footer
+│
+├── index.html  [body data-page="dashboard"]
+│   ├── #companySelector
+│   ├── #companyCriteriaList
+│   ├── KPI cards
+│   │   ├── #totalStudents
+│   │   ├── #eligibleCount
+│   │   ├── #ineligibleCount
+│   │   └── #shortlistedCount
+│   ├── #companyAllocationsContainer
+│   ├── #rankedTableBody
+│   ├── #ineligibleTableBody
+│   └── #departmentTableBody
+│       └── dashboard.js → api.js → dashboard/company/shortlist/report endpoints
+│
+├── students.html  [body data-page="students"]
+│   ├── #studentForm
+│   │   └── identity + academics + assessments + preferences
+│   ├── #bulkImportInput / #runBulkImportBtn
+│   ├── #studentSearch / #studentTableBody
+│   ├── #editStudentModal
+│   ├── #auditModal
+│   └── #migrationModal
+│       ├── students.js → api.js → /students and /auditlogs
+│       └── migration.js → legacy LocalStorage → POST /import
+│
+└── shortlist.html  [body data-page="shortlist"]
+    ├── #shortlistWorkspaceTabs
+    │   ├── #drives-preview-pane
+    │   │   ├── #companyDrivesGrid
+    │   │   ├── #eligibleTableBody
+    │   │   └── #rejectedTableBody
+    │   └── #allocations-pane
+    │       └── #allocatedTablesContainer
+    ├── #companyModal
+    │   └── drive, criteria, weights, seats, priority, date/time
+    └── #shareCompanyModal
+        └── shortlist.js → api.js → /companies and /shortlists
+```
+
+All DOM content is rendered with native JavaScript. Bootstrap 5.3.3 supplies layout, components, modals, and responsive styling. The shared API client unwraps the standard `{ success, data }` response, normalizes errors, attaches optional idempotency keys, and handles CSV downloads.
+
+### 4.3 Backend component structure
+
+```text
+backend/
+│
+├── server.js
+│   └── load environment → validate configuration → connect MongoDB → listen
+│
+├── app.js
+│   ├── serve index.html, students.html, shortlist.html
+│   ├── serve /css and /js
+│   ├── mount /api/v1
+│   └── central 404 and error handler
+│
+├── routes/
+│   ├── dashboardRoutes.js ──► dashboardController.js
+│   ├── studentRoutes.js   ──► studentController.js
+│   ├── importRoutes.js    ──► importController.js
+│   ├── companyRoutes.js   ──► companyController.js
+│   ├── shortlistRoutes.js ──► shortlistController.js
+│   └── auditRoutes.js     ──► auditController.js
+│
+├── services/
+│   ├── eligibilityService.js ──► criteria, scores, ranks, rejection reasons
+│   ├── shortlistService.js   ──► legacy shortlist capacity and reconciliation
+│   ├── reportService.js      ──► dashboard/department aggregation pipelines
+│   ├── mutationService.js    ──► MongoDB transaction boundary
+│   ├── idempotencyService.js ──► reserve, hash, replay, complete
+│   └── auditService.js       ──► immutable mutation history
+│
+├── middleware/
+│   ├── validateStudent.js
+│   ├── idempotency.js
+│   ├── requestLogger.js
+│   └── errorHandler.js
+│
+└── models/
+    ├── Student.js
+    ├── ShortlistState.js
+    ├── AuditLog.js
+    └── IdempotencyKey.js
+
+Reference schemas also exist for Company, Shortlist, and AllocationLock.
+The active controllers store drive and allocation data in ShortlistState.
+```
+
+### 4.4 Request and transaction flow
+
+```text
+User action
+    │
+    ▼
+DOM event handler
+    │
+    ▼
+api.js Fetch request
+    │
+    ▼
+Express middleware
+    ├── parse JSON
+    ├── log request
+    └── check Idempotency-Key
+            │
+            ├── completed identical request ──► return cached response
+            └── new request
+                    │
+                    ▼
+            Router → validation → controller
+                    │
+                    ▼
+              runMutation()
+                    │
+                    ├── reserve idempotency key
+                    ├── begin MongoDB transaction
+                    ├── enforce domain rules
+                    ├── write business data
+                    ├── write audit log
+                    ├── save completed response
+                    └── commit or roll back everything
+                            │
+                            ▼
+                { success: true, data: ... }
+                            │
+                            ▼
+                  DOM is rendered again
+```
+
+Read-only endpoints use normal queries or MongoDB aggregation pipelines. Create, update, delete, allocation, and offer-lifecycle endpoints use transactions with snapshot reads and majority writes. This requires MongoDB Atlas or another replica-set deployment.
+
+### 4.5 MongoDB runtime document layout
+
+```text
+MongoDB
+│
+├── students
+│   └── id, name, department, semester, CGPA, backlogs,
+│       aptitude, coding, communication, 10th/12th,
+│       preferredLocations, placementStatus, declineCount, isDeleted
+│
+├── shortliststates
+│   ├── key = "placement-default"
+│   │   └── Phase 1-compatible shortlist IDs, limit, revision
+│   ├── key = "company:<CODE>"
+│   │   └── company, role, location, work mode, CTC, seats, priority,
+│   │       date/time, eligibility criteria, score weights, status
+│   └── key = "allocations"
+│       └── metadata.items[]
+│           └── studentId, companyCode, score, rank, lifecycle status,
+│               reason, timestamps, soft-delete flag
+│
+├── auditlogs
+│   └── collection, recordId, action, oldValue, newValue, time
+│
+└── idempotencykeys
+    └── key, method, path, SHA-256 requestHash,
+        IN_PROGRESS/COMPLETED, statusCode, cached response
+```
+
+### 4.6 Core placement flow
+
+```text
+Active student
+    │
+    ├── fails company criteria ─────────────────────────► INELIGIBLE
+    │
+    └── passes criteria
+            │
+            ├── Drive interview flow ───────────────────► SHORTLISTED
+            │                                                │
+            │                                                ├── pass ─► OFFERED
+            │                                                └── fail ─► REJECTED
+            │
+            └── Priority allocation
+                    ├── seat available ─────────────────► SELECTED
+                    └── seat unavailable ───────────────► WAITLISTED
+                                                             │
+                               seat released ────────────────┘
+                                                             ▼
+                                                          OFFERED
+                                                             │
+                                      ┌──────────────────────┼─────────────────┐
+                                      ▼                      ▼                 ▼
+                                  ACCEPTED                DECLINED         WITHDRAWN
+                                      │                      │                 │
+                                      │                      └──────┬──────────┘
+                                      │                             ▼
+                                      │                    promote next valid
+                                      │                    waitlisted student
+                                      │
+                                      └── auto-decline every other active entry
+
+Important rules
+├── Rank: weighted score descending → CGPA descending → student ID ascending
+├── One final accepted/selected placement per student
+├── Optional dream upgrade: new CTC must be at least 2× current CTC
+├── Third offer decline: student becomes DEBARRED
+├── Concurrent last-seat acceptance: one winner; others receive 409
+├── Same-day overlapping interview slots: time-clash warning
+├── Student/company deletion: soft delete, preserve history
+└── Released occupied seat: rank-ordered waitlist cascade
+```
+
+This view represents the code's actual runtime path: frontend DOM → shared API client → Express pipeline → controllers/services → Mongoose → MongoDB, with transactional audit and idempotency protection around mutations.
